@@ -14,22 +14,23 @@ namespace PaynetEasy\PaynetEasyApi;
 // not follow a redirect.
 $is_server_callback = isset($_GET['callback']) && $_GET['callback'] === '1';
 
+// The gateway fields of the request, from the query and the posted form only
+// ($_REQUEST may also contain cookies)
+$gateway_fields = array();
+$request = array_merge($_GET, $_POST);
+foreach (array('order_id', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
+               'merchant-order-id', 'control', 'merchant_control', 'amount',
+               'error_message', 'error-message', 'error_code', 'error-code') as $field)
+{
+    if (isset($request[$field]) && is_scalar($request[$field]))
+    {
+        $gateway_fields[$field] = (string) $request[$field];
+    }
+}
+
 if (!$is_server_callback && isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
 {
-    $request = array_merge($_GET, $_POST);
-    $query   = array();
-
-    foreach (array('order_id', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
-                   'merchant-order-id', 'control', 'merchant_control', 'amount',
-                   'error_message', 'error-message', 'error_code', 'error-code') as $field)
-    {
-        if (isset($request[$field]) && is_scalar($request[$field]))
-        {
-            $query[$field] = (string) $request[$field];
-        }
-    }
-
-    header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($query), true, 303);
+    header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($gateway_fields), true, 303);
     exit;
 }
 
@@ -466,4 +467,4 @@ class SaleFinisher
 }
 
 $sale_finisher = new SaleFinisher;
-$sale_finisher->finish_sale(isset($_GET['order_id']) ? $_GET['order_id'] : 0, $_REQUEST, $is_server_callback);
+$sale_finisher->finish_sale(isset($_GET['order_id']) ? $_GET['order_id'] : 0, $gateway_fields, $is_server_callback);
