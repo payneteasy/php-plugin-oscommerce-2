@@ -101,6 +101,38 @@ class payneteasyform
                             : 0;
         $this->enabled      = defined('MODULE_PAYMENT_PAYNETEASYFORM_STATUS')
                             && MODULE_PAYMENT_PAYNETEASYFORM_STATUS == 'Yes';
+
+        // Without valid order statuses a paid order could not be told from an unpaid one:
+        // the module is not offered at checkout until they are set
+        if (defined('MODULE_PAYMENT_PAYNETEASYFORM_STATUS') && !self::statuses_valid())
+        {
+            $this->enabled     = false;
+            if (defined('MODULE_PAYMENT_PAYNETEASYFORM_STATUSES_INVALID'))
+            {
+                $this->description = '<strong style="color:red">' . MODULE_PAYMENT_PAYNETEASYFORM_STATUSES_INVALID . '</strong><br>' . $this->description;
+            }
+        }
+    }
+
+    /**
+     * True, if the statuses after a payment are set, differ from each other
+     * and from the status of a new order
+     *
+     * @return      boolean
+     */
+    public static function statuses_valid()
+    {
+        if (!defined('MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS')
+            || !defined('MODULE_PAYMENT_PAYNETEASYFORM_ERROR_PAYMENT_ORDER_STATUS'))
+        {
+            return false;
+        }
+
+        $success = (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS;
+        $error   = (int) MODULE_PAYMENT_PAYNETEASYFORM_ERROR_PAYMENT_ORDER_STATUS;
+        $new     = (int) DEFAULT_ORDERS_STATUS_ID;
+
+        return $success > 0 && $error > 0 && $success !== $error && $success !== $new && $error !== $new;
     }
 
     /**
@@ -206,11 +238,14 @@ class payneteasyform
                                  $order->info['currency'])
             ;
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
             $this->log_exception($e);
             $this->cancel_order($order);
-            $this->error_redirect();
+            // The customer data did not pass the checks of the gateway (phone, address):
+            // the customer is asked to correct them
+            $this->error_redirect($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+                                  && empty($response) ? 'data' : 'technical');
         }
 
         tep_redirect($response->getRedirectUrl());
@@ -228,12 +263,16 @@ class payneteasyform
         // The request carries only an error code, the text comes from the language file
         $code = isset($_REQUEST['error']) ? (string) $_REQUEST['error'] : '';
 
+        $texts = array
+        (
+            'declined'  => MODULE_PAYMENT_PAYNETEASYFORM_DECLINED,
+            'data'      => MODULE_PAYMENT_PAYNETEASYFORM_DATA_ERROR
+        );
+
         return array
         (
             'title' => MODULE_PAYMENT_PAYNETEASYFORM_NOT_PASSED,
-            'error' => $code === 'declined'
-                     ? MODULE_PAYMENT_PAYNETEASYFORM_DECLINED
-                     : MODULE_PAYMENT_PAYNETEASYFORM_TECHNICAL_ERROR
+            'error' => isset($texts[$code]) ? $texts[$code] : MODULE_PAYMENT_PAYNETEASYFORM_TECHNICAL_ERROR
         );
     }
 
@@ -288,19 +327,60 @@ class payneteasyform
                                 'sandbox',
                                 "tep_cfg_select_option(array('sandbox', 'production'), ");
 
+        // Defaults: "Processing" of the shop for a paid order, an own status for a failed payment
         $this->add_config_field('MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS',
                                 'Order status after success payment',
-                                '',
-                                '',
+                                'Must differ from the status of a new order.',
+                                (string) $this->find_or_create_status('Processing', false),
                                 "tep_cfg_pull_down_order_statuses(",
                                 "tep_get_order_status_name");
 
         $this->add_config_field('MODULE_PAYMENT_PAYNETEASYFORM_ERROR_PAYMENT_ORDER_STATUS',
                                 'Order status after payment with error',
-                                '',
-                                '',
+                                'Must differ from the status of a new order and of a paid order.',
+                                (string) $this->find_or_create_status('Payment failed', true),
                                 "tep_cfg_pull_down_order_statuses(",
                                 "tep_get_order_status_name");
+    }
+
+    /**
+     * Id of the order status with the name, created for every language when it is
+     * missing and $create is true; 0 when it is missing and not created
+     *
+     * @param       string      $name       Status name
+     * @param       boolean     $create     Create a missing status
+     *
+     * @return      integer
+     */
+    protected function find_or_create_status($name, $create)
+    {
+        $row = tep_db_fetch_array(tep_db_query(
+            "select orders_status_id from " . TABLE_ORDERS_STATUS . " where orders_status_name = '" . tep_db_input($name) . "' limit 1"
+        ));
+        if ($row)
+        {
+            return (int) $row['orders_status_id'];
+        }
+        if (!$create)
+        {
+            return 0;
+        }
+
+        $max = tep_db_fetch_array(tep_db_query("select max(orders_status_id) as max_id from " . TABLE_ORDERS_STATUS));
+        $id  = (int) $max['max_id'] + 1;
+
+        $languages = tep_db_query("select languages_id from " . TABLE_LANGUAGES);
+        while ($language = tep_db_fetch_array($languages))
+        {
+            tep_db_perform(TABLE_ORDERS_STATUS, array
+            (
+                'orders_status_id'   => $id,
+                'language_id'        => (int) $language['languages_id'],
+                'orders_status_name' => $name
+            ));
+        }
+
+        return $id;
     }
 
     /**
@@ -399,7 +479,7 @@ class payneteasyform
      *
      * @param       Exception       $error      Exception to log
      */
-    protected function log_exception(Exception $error)
+    protected function log_exception(\Throwable $error)
     {
         // The catalog has no logger class: write to the PHP error log
         error_log('PaynetEasy: ' . (string) $error);
@@ -415,9 +495,10 @@ class payneteasyform
         $order->info['order_status']    = MODULE_PAYMENT_PAYNETEASYFORM_ERROR_PAYMENT_ORDER_STATUS;
         $order->info['comments']        = MODULE_PAYMENT_PAYNETEASYFORM_TECHNICAL_ERROR;
 
+        // No e-mail is sent here: the history does not say the customer was notified
         $this
             ->get_database_aggregate()
-            ->update_order_status($order)
+            ->update_order_status($order, false)
         ;
     }
 

@@ -23,7 +23,8 @@ class PaynetMailerAggregate
 
         $email_text = $this->get_email_text($order);
 
-        tep_mail($order->customer['firstname'] . ' ' . $order->customer['lastname'],
+        $names = PaynetPaymentAggregate::customer_names($order->customer);
+        tep_mail(trim($names[0] . ' ' . $names[1]),
                  $order->customer['email_address'],
                  EMAIL_TEXT_SUBJECT,
                  $email_text,
