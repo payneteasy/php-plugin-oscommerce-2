@@ -132,6 +132,13 @@ class SaleFinisher
                 $this->success_redirect();
             }
 
+            // An approved payment of an order processed further (cancelled or changed by the
+            // merchant while the customer paid) is not lost: the order gets a note
+            if ($status !== null)
+            {
+                $this->note_unexpected_payment($order_id, $status, $callback_data);
+            }
+
             // A notification for an order that already has its result needs no repeat
             $this->error_redirect($this->_is_server_callback && $status !== null ? 'declined' : 'technical');
         }
@@ -151,7 +158,7 @@ class SaleFinisher
                 ->finish_sale($order, $callback_data);
             ;
         }
-        catch (\Exception $e)
+        catch (\Throwable $e)
         {
             // Invalid data: the order is not changed
             $this->log_exception($e);
@@ -170,6 +177,54 @@ class SaleFinisher
             $this->cancel_order($order, $message);
             $this->error_redirect('declined');
         }
+    }
+
+    /**
+     * Adds a note to an order that does not wait for its payment when the request is
+     * a checked approval of its payment. Invalid data adds nothing.
+     *
+     * @param       integer     $order_id       Order id
+     * @param       integer     $status         Current order status
+     * @param       array       $callback_data  Gateway fields of the request
+     */
+    protected function note_unexpected_payment($order_id, $status, array $callback_data)
+    {
+        // The paid order needs no note about its own payment
+        if (   !isset($callback_data['status']) || $callback_data['status'] !== 'approved'
+            || $status === (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS)
+        {
+            return;
+        }
+
+        try
+        {
+            $order = $this->get_order($order_id);
+            if (empty($order->info['paynet_order_id']))
+            {
+                return;
+            }
+
+            $response = $this
+                ->get_payment_aggregate()
+                ->finish_sale($order, $callback_data)
+            ;
+        }
+        catch (\Throwable $e)
+        {
+            return;
+        }
+
+        if (!$response || !$response->isApproved())
+        {
+            return;
+        }
+
+        $payment = preg_replace('/[^0-9]/', '', (string) $order->info['paynet_order_id']);
+
+        $this
+            ->get_database_aggregate()
+            ->add_order_note($order_id, $status, 'PaynetEasy: payment ' . $payment . ' was approved, but the order had already been processed. The order status was not changed, check the payment.')
+        ;
     }
 
     /**
@@ -411,7 +466,7 @@ class SaleFinisher
      *
      * @param       Exception       $error      Exception to log
      */
-    protected function log_exception(\Exception $error)
+    protected function log_exception(\Throwable $error)
     {
         // The catalog has no logger class: write to the PHP error log
         error_log('PaynetEasy: ' . $error->getMessage());

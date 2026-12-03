@@ -20,6 +20,14 @@ class PaynetDatabaseAggregate
      */
     public function ensure_payments_table()
     {
+        // Once per request
+        static $checked = false;
+        if ($checked)
+        {
+            return;
+        }
+        $checked = true;
+
         tep_db_query(
             "create table if not exists " . self::TABLE_PAYMENTS . " (" .
             "id int unsigned not null auto_increment, " .
@@ -172,12 +180,40 @@ class PaynetDatabaseAggregate
      *
      * @param       order       $order          Order
      */
-    public function update_order_status(OsCommerceOrder $order)
+    public function update_order_status(OsCommerceOrder $order, $customer_notified = null)
     {
         tep_db_query("update " . TABLE_ORDERS . " set orders_status = '" . (int) $order->info['order_status'] .
                      "' where orders_id = '" . (int) $order->info['order_id'] . "'");
 
-        $this->insert_order_status_history($order);
+        $this->insert_order_status_history($order, $customer_notified);
+    }
+
+    /**
+     * Adds a comment to the order history once, the order status is not changed
+     *
+     * @param       integer     $order_id       Order id
+     * @param       integer     $status_id      Current order status
+     * @param       string      $comment        Comment
+     */
+    public function add_order_note($order_id, $status_id, $comment)
+    {
+        $exists = tep_db_fetch_array(tep_db_query(
+            "select orders_status_history_id from " . TABLE_ORDERS_STATUS_HISTORY .
+            " where orders_id = '" . (int) $order_id . "' and comments = '" . tep_db_input($comment) . "' limit 1"
+        ));
+        if ($exists)
+        {
+            return;
+        }
+
+        tep_db_perform(TABLE_ORDERS_STATUS_HISTORY, array
+        (
+            'orders_id'         => (int) $order_id,
+            'orders_status_id'  => (int) $status_id,
+            'date_added'        => 'now()',
+            'customer_notified' => 0,
+            'comments'          => $comment
+        ));
     }
 
     /**
@@ -185,14 +221,15 @@ class PaynetDatabaseAggregate
      *
      * @param       order       $order          Order
      */
-    public function insert_order_status_history(OsCommerceOrder $order)
+    public function insert_order_status_history(OsCommerceOrder $order, $customer_notified = null)
     {
         tep_db_perform(TABLE_ORDERS_STATUS_HISTORY, array
         (
             'orders_id'         => $order->info['order_id'],
             'orders_status_id'  => $order->info['order_status'],
             'date_added'        => 'now()',
-            'customer_notified' => SEND_EMAILS == 'true',
+            // Notified only when an e-mail is sent with this change
+            'customer_notified' => $customer_notified === null ? (SEND_EMAILS == 'true' ? 1 : 0) : ($customer_notified ? 1 : 0),
             'comments'          => $order->info['comments']
         ));
     }

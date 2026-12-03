@@ -86,16 +86,21 @@ class PaynetPaymentAggregate
         $paynet_customer        = new Customer;
         $query_config           = new QueryConfig;
 
-        $state_code = tep_get_zone_code($oscommerce_customer['country']['id'],
+        // An order loaded from the database has the state name only, no country or zone id
+        $state_code = isset($oscommerce_customer['country']['id'], $oscommerce_customer['zone_id'])
+                    ? tep_get_zone_code($oscommerce_customer['country']['id'],
                                         $oscommerce_customer['zone_id'],
-                                        $oscommerce_customer['state']);
+                                        $oscommerce_customer['state'])
+                    : (isset($oscommerce_customer['state']) ? (string) $oscommerce_customer['state'] : '');
 
+        // City and street up to 50 characters, postcode up to 10, the phone in the form
+        // the gateway takes: the limits of the gateway
         $paynet_address
             ->setCountry($oscommerce_customer['country']['iso_code_2'])
-            ->setCity($oscommerce_customer['city'])
-            ->setFirstLine($oscommerce_customer['street_address'])
-            ->setZipCode($oscommerce_customer['postcode'])
-            ->setPhone($oscommerce_customer['telephone'])
+            ->setCity(self::cut($oscommerce_customer['city'], 50))
+            ->setFirstLine(self::cut($oscommerce_customer['street_address'], 50))
+            ->setZipCode(self::cut($oscommerce_customer['postcode'], 10))
+            ->setPhone(self::gateway_phone($oscommerce_customer['telephone']))
         ;
 
         // The gateway accepts only US and Canada state codes
@@ -104,10 +109,13 @@ class PaynetPaymentAggregate
             $paynet_address->setState($state_code);
         }
 
+        // An order loaded from the database has the full name only
+        $names = self::customer_names($oscommerce_customer);
+
         $paynet_customer
             ->setEmail($oscommerce_customer['email_address'])
-            ->setFirstName($oscommerce_customer['firstname'])
-            ->setLastName($oscommerce_customer['lastname'])
+            ->setFirstName(self::cut($names[0], 50))
+            ->setLastName(self::cut($names[1], 50))
             ->setIpAddress(tep_get_ip_address())
         ;
 
@@ -151,6 +159,58 @@ class PaynetPaymentAggregate
         ;
 
         return $paynet_transaction;
+    }
+
+    /**
+     * First and last name of the customer: the fields of the checkout order,
+     * or the full name of an order loaded from the database
+     *
+     * @param       array       $customer       Customer of the order
+     *
+     * @return      array                       [first name, last name]
+     */
+    public static function customer_names(array $customer)
+    {
+        if (isset($customer['firstname']) || isset($customer['lastname']))
+        {
+            return array((string) (isset($customer['firstname']) ? $customer['firstname'] : ''),
+                         (string) (isset($customer['lastname'])  ? $customer['lastname']  : ''));
+        }
+
+        $parts = preg_split('/\s+/', trim(isset($customer['name']) ? (string) $customer['name'] : ''), 2);
+
+        return array((string) $parts[0], isset($parts[1]) ? (string) $parts[1] : '');
+    }
+
+    /**
+     * The phone in the form the gateway takes (6-15 characters), or an empty string
+     *
+     * @param       string      $phone      Phone of the customer
+     *
+     * @return      string
+     */
+    public static function gateway_phone($phone)
+    {
+        $phone  = trim((string) $phone);
+        $digits = preg_replace('/\D+/', '', $phone);
+        $phone  = ($digits !== '' && strpos($phone, '+') === 0 ? '+' : '') . $digits;
+
+        return strlen($phone) >= 6 && strlen($phone) <= 15 ? $phone : '';
+    }
+
+    /**
+     * The text cut to the given number of characters
+     *
+     * @param       string      $text
+     * @param       integer     $length
+     *
+     * @return      string
+     */
+    public static function cut($text, $length)
+    {
+        $text = trim((string) $text);
+
+        return function_exists('mb_substr') ? mb_substr($text, 0, $length, 'UTF-8') : substr($text, 0, $length);
     }
 
     /**
