@@ -482,7 +482,8 @@ class payneteasyform
     protected function log_exception(\Throwable $error)
     {
         // The catalog has no logger class: write to the PHP error log
-        error_log('PaynetEasy: ' . (string) $error);
+        // Only the class and the code: the message and the stack can hold customer data
+        error_log('PaynetEasy: ' . get_class($error) . ' (code ' . (int) $error->getCode() . ')');
     }
 
     /**

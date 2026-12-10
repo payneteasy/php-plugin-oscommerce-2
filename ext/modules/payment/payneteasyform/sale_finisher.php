@@ -19,17 +19,19 @@ $is_server_callback = isset($_GET['callback']) && $_GET['callback'] === '1';
 $gateway_fields = array();
 $request = array_merge($_GET, $_POST);
 foreach (array('order_id', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
-               'merchant-order-id', 'control', 'merchant_control', 'amount',
-               'error_message', 'error-message', 'error_code', 'error-code') as $field)
+               'merchant-order-id', 'control', 'merchant_control', 'amount') as $field)
 {
     if (isset($request[$field]) && is_scalar($request[$field]))
     {
-        $gateway_fields[$field] = (string) $request[$field];
+        $gateway_fields[$field] = substr((string) $request[$field], 0, 255);
     }
 }
 
 if (!$is_server_callback && isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
 {
+    // The address carries the signed fields: it is not kept or passed on
+    header('Cache-Control: no-store');
+    header('Referrer-Policy: no-referrer');
     header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($gateway_fields), true, 303);
     exit;
 }
@@ -125,7 +127,7 @@ class SaleFinisher
                     }
                     catch (\Exception $e)
                     {
-                        $this->log_exception($e);
+                        $this->log_exception($e, $order_id);
                     }
                 }
 
@@ -161,7 +163,7 @@ class SaleFinisher
         catch (\Throwable $e)
         {
             // Invalid data: the order is not changed
-            $this->log_exception($e);
+            $this->log_exception($e, $order_id);
             $this->error_redirect();
         }
 
@@ -465,11 +467,13 @@ class SaleFinisher
      * Log exception message
      *
      * @param       Exception       $error      Exception to log
+     * @param       integer         $order_id   Order the request is for, 0 if not known
      */
-    protected function log_exception(\Throwable $error)
+    protected function log_exception(\Throwable $error, $order_id = 0)
     {
         // The catalog has no logger class: write to the PHP error log
-        error_log('PaynetEasy: ' . $error->getMessage());
+        // Only the class and the code: the message can hold customer data
+        error_log('PaynetEasy: ' . get_class($error) . ' (code ' . (int) $error->getCode() . ')' . ($order_id ? ', order ' . (int) $order_id : ''));
     }
 
     /**
