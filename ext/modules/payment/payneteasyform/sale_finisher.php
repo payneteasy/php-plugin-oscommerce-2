@@ -92,6 +92,26 @@ class SaleFinisher
     protected $_is_server_callback = false;
 
     /**
+     * True if the request carries the gateway signature for the order
+     *
+     * @var boolean
+     */
+    protected $_is_signed = false;
+
+    /**
+     * Times the page of a payment that is not finished opens itself again, every
+     * WAIT_SECONDS seconds; then the customer sees that the result is not known yet
+     */
+    const MAX_WAIT_PAGES = 12;
+
+    const WAIT_SECONDS = 10;
+
+    /**
+     * Note for the merchant about a payment with a result that is not known
+     */
+    const UNKNOWN_RESULT_NOTE = 'PaynetEasy: the result of the payment is not known yet. Check the payment in the PaynetEasy merchant interface.';
+
+    /**
      * Finish sale and redirect customer to payment result page
      *
      * @param       integer     $order_id           Order id to start sale
@@ -100,6 +120,10 @@ class SaleFinisher
     {
         $order_id = (int) $order_id;
         $this->_is_server_callback = (bool) $is_server_callback;
+        // A request with the signature of the gateway: a failure to process it now is
+        // temporary and the result may still come
+        $this->_is_signed = $this->get_payment_aggregate()->is_signed_request($order_id, $callback_data)
+                         && $this->is_payment_of_order($order_id, $callback_data);
 
         // The customer return and the gateway callback may come at the same time:
         // the order is checked and updated by one request at a time.
@@ -107,7 +131,7 @@ class SaleFinisher
         if (!$this->lock_order($order_id))
         {
             error_log('PaynetEasy: order ' . $order_id . ' is being processed by another request');
-            $this->error_redirect();
+            $this->not_processed($order_id, $callback_data, $this->_is_signed);
         }
 
         $status   = $this->get_order_status_id($order_id);
@@ -136,13 +160,36 @@ class SaleFinisher
 
             // An approved payment of an order processed further (cancelled or changed by the
             // merchant while the customer paid) is not lost: the order gets a note
-            if ($status !== null)
+            $late_approval = $status !== null ? $this->note_unexpected_payment($order_id, $status, $callback_data) : false;
+
+            // A notification for an order that already has its result needs no repeat, unless it
+            // is an approval that can not be checked now: the gateway sends it again
+            if ($this->_is_server_callback)
             {
-                $this->note_unexpected_payment($order_id, $status, $callback_data);
+                if ($late_approval === 'unknown')
+                {
+                    $this->not_processed($order_id, $callback_data, true);
+                }
+                $this->error_redirect($status !== null ? 'declined' : 'technical');
             }
 
-            // A notification for an order that already has its result needs no repeat
-            $this->error_redirect($this->_is_server_callback && $status !== null ? 'declined' : 'technical');
+            // An approval that can not be checked now: the customer waits, the check is repeated
+            if ($late_approval === 'unknown')
+            {
+                $this->wait_page($order_id, $callback_data);
+            }
+
+            // The customer of a declined order sees the decline (only the customer of the order or
+            // the gateway); the result of an order processed further by the merchant, or approved
+            // after the decline, is checked by the shop
+            if (    $status === (int) MODULE_PAYMENT_PAYNETEASYFORM_ERROR_PAYMENT_ORDER_STATUS && $late_approval === false
+                &&  !$this->has_late_approval_note($order_id)
+                &&  ($this->_is_signed || $this->is_order_of_session_customer($order_id)))
+            {
+                $this->error_redirect('declined');
+            }
+
+            $this->unknown_page($order_id, $this->_is_signed);
         }
 
         $order = $this->get_order($order_id);
@@ -157,14 +204,22 @@ class SaleFinisher
 
             $response = $this
                 ->get_payment_aggregate()
-                ->finish_sale($order, $callback_data);
+                ->finish_sale($order, $callback_data, !$this->_is_server_callback);
             ;
         }
         catch (\Throwable $e)
         {
-            // Invalid data: the order is not changed
+            // Invalid data or a failure: the order is not changed
             $this->log_exception($e, $order_id);
-            $this->error_redirect();
+            $this->not_processed($order_id, $callback_data,
+                                 $this->_is_signed && $this->get_payment_aggregate()->is_temporary_failure($e));
+            return;
+        }
+
+        // The customer came back before the payment was finished: the order waits for the result
+        if ($response->isProcessing())
+        {
+            $this->wait_page($order_id, $callback_data);
         }
 
         if ($response->isApproved())
@@ -188,6 +243,9 @@ class SaleFinisher
      * @param       integer     $order_id       Order id
      * @param       integer     $status         Current order status
      * @param       array       $callback_data  Gateway fields of the request
+     *
+     * @return      string|false                'approved' for a checked approval, 'unknown' for a signed
+     *                                          approval that can not be checked now, false otherwise
      */
     protected function note_unexpected_payment($order_id, $status, array $callback_data)
     {
@@ -195,7 +253,7 @@ class SaleFinisher
         if (   !isset($callback_data['status']) || $callback_data['status'] !== 'approved'
             || $status === (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS)
         {
-            return;
+            return false;
         }
 
         try
@@ -203,7 +261,7 @@ class SaleFinisher
             $order = $this->get_order($order_id);
             if (empty($order->info['paynet_order_id']))
             {
-                return;
+                return false;
             }
 
             $response = $this
@@ -213,12 +271,12 @@ class SaleFinisher
         }
         catch (\Throwable $e)
         {
-            return;
+            return $this->_is_signed && $this->get_payment_aggregate()->is_temporary_failure($e) ? 'unknown' : false;
         }
 
         if (!$response || !$response->isApproved())
         {
-            return;
+            return false;
         }
 
         $payment = preg_replace('/[^0-9]/', '', (string) $order->info['paynet_order_id']);
@@ -227,6 +285,53 @@ class SaleFinisher
             ->get_database_aggregate()
             ->add_order_note($order_id, $status, 'PaynetEasy: payment ' . $payment . ' was approved, but the order had already been processed. The order status was not changed, check the payment.')
         ;
+
+        return 'approved';
+    }
+
+    /**
+     * True if the gateway approved a payment of the order after the order got its result:
+     * the order history has the note about it
+     *
+     * @param       integer     $order_id       Order id
+     *
+     * @return      boolean
+     */
+    protected function has_late_approval_note($order_id)
+    {
+        $row = tep_db_fetch_array(tep_db_query(
+            "select orders_status_history_id from " . TABLE_ORDERS_STATUS_HISTORY .
+            " where orders_id = '" . (int) $order_id . "'" .
+            " and comments like 'PaynetEasy: payment % was approved, but the order had already been processed%' limit 1"
+        ));
+
+        return !empty($row);
+    }
+
+    /**
+     * True if the payment id of the request is the payment started for the order: the signed
+     * ids are joined without a separator, so the signature alone does not name the payment
+     *
+     * @param       integer     $order_id           Order id
+     * @param       array       $callback_data      Gateway fields of the request
+     *
+     * @return      boolean
+     */
+    protected function is_payment_of_order($order_id, array $callback_data)
+    {
+        try
+        {
+            $payment = $this->get_database_aggregate()->select_payment($order_id);
+        }
+        catch (\Throwable $e)
+        {
+            return false;
+        }
+
+        $paynet_id = isset($callback_data['orderid']) ? $callback_data['orderid']
+                   : (isset($callback_data['paynet-order-id']) ? $callback_data['paynet-order-id'] : '');
+
+        return !empty($payment['paynet_order_id']) && (string) $payment['paynet_order_id'] === (string) $paynet_id;
     }
 
     /**
@@ -371,6 +476,147 @@ class SaleFinisher
         ;
 
         $this->clear_cart($order);
+    }
+
+    /**
+     * The request could not be processed. A temporary failure of a signed request: the gateway
+     * sends its notification again, the customer waits for the result. Otherwise the
+     * notification is not accepted and the customer is told that the result is not known.
+     *
+     * @param       integer     $order_id           Order id
+     * @param       array       $callback_data      Gateway fields of the request
+     * @param       boolean     $temporary          The result may still come
+     */
+    protected function not_processed($order_id, array $callback_data, $temporary)
+    {
+        $this->unlock_order();
+
+        if ($this->_is_server_callback)
+        {
+            if ($temporary)
+            {
+                header('HTTP/1.1 503 Service Unavailable');
+                header('Retry-After: 60');
+                echo 'RETRY';
+                exit;
+            }
+
+            $this->error_redirect();
+        }
+
+        if ($temporary)
+        {
+            $this->wait_page($order_id, $callback_data);
+        }
+
+        $this->unknown_page($order_id, $this->_is_signed);
+    }
+
+    /**
+     * The page of a payment that is not finished: it opens itself again a few times and
+     * then says that the result is not known yet
+     *
+     * @param       integer     $order_id           Order id
+     * @param       array       $callback_data      Signed fields of the return
+     */
+    protected function wait_page($order_id, array $callback_data)
+    {
+        $this->unlock_order();
+
+        $shown = isset($_GET['pne_wait']) && is_scalar($_GET['pne_wait']) ? max(0, (int) $_GET['pne_wait']) : 0;
+
+        if ($shown >= self::MAX_WAIT_PAGES)
+        {
+            $this->unknown_page($order_id, true);
+        }
+
+        // The same signed fields: the order may get its result from the gateway notification
+        $fields = $callback_data;
+        $fields['order_id'] = (int) $order_id;
+        $fields['pne_wait'] = $shown + 1;
+
+        $this->message_page(MODULE_PAYMENT_PAYNETEASYFORM_PROCESSING,
+                            $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($fields, '', '&'));
+    }
+
+    /**
+     * The page of a payment with a result that is not known: the order is not changed,
+     * the merchant gets a note when the request was signed by the gateway
+     *
+     * @param       integer     $order_id           Order id
+     * @param       boolean     $signed             The request has the signature of the gateway
+     */
+    protected function unknown_page($order_id, $signed)
+    {
+        $this->unlock_order();
+
+        // Nobody waits for the result of another order
+        if (!$signed && !$this->is_order_of_session_customer($order_id))
+        {
+            tep_redirect(tep_href_link(FILENAME_DEFAULT));
+        }
+
+        if ($signed)
+        {
+            try
+            {
+                // Under the lock of the order: the gateway notification may give the result right now
+                if ($this->lock_order($order_id))
+                {
+                    $status = $this->get_order_status_id($order_id);
+                    if ($this->is_awaiting_payment($status))
+                    {
+                        $this->get_database_aggregate()->add_order_note($order_id, $status, self::UNKNOWN_RESULT_NOTE);
+                    }
+                    $this->unlock_order();
+
+                    // The gateway notification has paid the order meanwhile: the cart of the
+                    // returning customer is cleared, as for a return after the payment
+                    if ($status === (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS && !$this->_is_server_callback)
+                    {
+                        if ($this->is_order_of_session_customer($order_id))
+                        {
+                            $this->clear_cart($this->get_order($order_id));
+                        }
+                        $this->success_redirect();
+                    }
+                }
+            }
+            catch (\Throwable $e)
+            {
+                $this->log_exception($e, $order_id);
+            }
+        }
+
+        $this->message_page(MODULE_PAYMENT_PAYNETEASYFORM_UNKNOWN);
+    }
+
+    /**
+     * A simple page with one of the fixed texts and a link to the shop
+     *
+     * @param       string          $text           Text for the customer
+     * @param       string|null     $refresh_url    The page opens this address after WAIT_SECONDS
+     */
+    protected function message_page($text, $refresh_url = null)
+    {
+        $html = function ($value)
+        {
+            return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+        };
+
+        header('Content-Type: text/html; charset=UTF-8');
+        // The address carries the signed fields: it is not kept or passed on
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+
+        echo '<!DOCTYPE html><html><head><meta charset="UTF-8">'
+           . ($refresh_url !== null ? '<meta http-equiv="refresh" content="' . self::WAIT_SECONDS . ';url=' . $html($refresh_url) . '">' : '')
+           . '<title>' . $html(MODULE_PAYMENT_PAYNETEASYFORM_PROCESSING_TITLE) . '</title></head><body>'
+           . '<h1>' . $html(MODULE_PAYMENT_PAYNETEASYFORM_PROCESSING_TITLE) . '</h1>'
+           . '<p>' . $html($text) . '</p>'
+           . '<p><a href="' . $html(tep_href_link(FILENAME_DEFAULT)) . '">' . $html(STORE_NAME) . '</a></p>'
+           . '</body></html>';
+        exit;
     }
 
     /**
