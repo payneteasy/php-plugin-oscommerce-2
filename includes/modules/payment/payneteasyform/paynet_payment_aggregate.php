@@ -55,17 +55,88 @@ class PaynetPaymentAggregate
      *
      * @param       order           $oscommerce_order                   OsCommerce order
      * @param       array           $callback_data                      Callback data from paynet
+     * @param       boolean         $customer_return                    The customer comes back from the payment form
      *
      * @return      \PaynetEasy\PaynetEasyApi\Transport\CallbackResponse       Callback object
      */
-    public function finish_sale(OsCommerceOrder $oscommerce_order, array $callback_data)
+    public function finish_sale(OsCommerceOrder $oscommerce_order, array $callback_data, $customer_return = false)
     {
         $paynet_transaction = $this->get_paynet_transaction($oscommerce_order);
         $paynet_transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
 
+        // The customer may come back while the payment is still processing (3-D Secure,
+        // bank processing): such a return leaves the order as it is. A server callback
+        // always has a final status.
         return $this
             ->get_payment_processor()
+            ->setCustomerReturnProcessingAllowed((bool) $customer_return)
             ->processCustomerReturn(new CallbackResponse($callback_data), $paynet_transaction);
+    }
+
+    /**
+     * True, if the request carries the gateway signature for this order: the status, the payment
+     * id and the order id are signed with the key of the shop. A request without it is not
+     * from the gateway.
+     *
+     * @param       integer     $order_id           Order id of the address
+     * @param       array       $callback_data      Request fields
+     *
+     * @return      boolean
+     */
+    public function is_signed_request($order_id, array $callback_data)
+    {
+        try
+        {
+            $response = new CallbackResponse($callback_data);
+            $key      = (string) MODULE_PAYMENT_PAYNETEASYFORM_SIGNING_KEY;
+            $control  = (string) $response->getControlCode();
+
+            return  $key !== ''
+                &&  (string) $response->getPaymentClientId() === (string) (int) $order_id
+                &&  $control !== ''
+                &&  hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
+                                     $response->getPaymentClientId() . $key), $control);
+        }
+        catch (\Exception $e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * True, if the signed request could not be processed now and the result may still come:
+     * the status request failed or the gateway does not confirm the approval yet. Data that
+     * do not match the payment are final.
+     *
+     * @param       \Throwable     $exception
+     *
+     * @return      boolean
+     */
+    public function is_temporary_failure(\Throwable $exception)
+    {
+        // A failure of the database (PHP 8.1+ throws it): the result may still be recorded
+        if ($exception instanceof \mysqli_sql_exception || $exception instanceof \PDOException)
+        {
+            return true;
+        }
+
+        if (!$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException)
+        {
+            // Not a check of the data: a failure of the shop or of the request
+            return !$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException
+                && !$exception instanceof \RuntimeException;
+        }
+
+        // The status request did not go through
+        if ($exception->getPrevious() !== null)
+        {
+            return true;
+        }
+
+        // The gateway does not report the payment as approved yet. An error answer to the status
+        // request lists all fields, the status among them: it is temporary too. A lost approval
+        // costs more than a few repeated notifications.
+        return (bool) preg_match('/not confirmed by the gateway: (.*, )?status(,|$)/', $exception->getMessage());
     }
 
     /**
