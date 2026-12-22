@@ -19,7 +19,7 @@
 
 ## Системные требования
 
-* PHP 5.3 - 5.5
+* PHP 7.1 или новее (требование библиотеки payneteasy/php-library-payneteasy-api)
 * [Расширение curl](http://php.net/manual/en/book.curl.php)
 * [OsCommerce](http://www.oscommerce.com/Products) 2.x (плагин тестировался с версией 2.3)
 

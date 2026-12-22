@@ -219,6 +219,14 @@ class payneteasyform
 
         try
         {
+            // A wrong setting is a technical problem of the shop, not of the customer data
+            $setting = $this->get_invalid_setting();
+            if ($setting !== null)
+            {
+                error_log('PaynetEasy: the module setting "' . $setting . '" is empty or not valid, the payment was not started');
+                throw new RuntimeException('The module settings do not allow to start the payment');
+            }
+
             $response = $this
                 ->get_payment_aggregate()
                 ->start_sale($order, $this->get_return_url($order));
@@ -237,11 +245,20 @@ class payneteasyform
                                  $this->get_payment_aggregate()->get_order_amount($order),
                                  $order->info['currency'])
             ;
+
+            $this->remember_checkout_cart($order->info['order_id']);
         }
         catch (\Throwable $e)
         {
             $this->log_exception($e);
-            $this->cancel_order($order);
+            try
+            {
+                $this->cancel_order($order);
+            }
+            catch (\Throwable $cancel_error)
+            {
+                $this->log_exception($cancel_error);
+            }
             // The customer data did not pass the checks of the gateway (phone, address):
             // the customer is asked to correct them
             $this->error_redirect($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
@@ -249,6 +266,74 @@ class payneteasyform
         }
 
         tep_redirect($response->getRedirectUrl());
+    }
+
+    /**
+     * Name of the first module setting that does not allow to start a payment, null if all
+     * are set: login, end point, signing key, https URL of the gateway of the active mode
+     *
+     * @return      string|null
+     */
+    protected function get_invalid_setting()
+    {
+        $value = function ($name)
+        {
+            return defined($name) ? trim((string) constant($name)) : '';
+        };
+
+        foreach (array('MODULE_PAYMENT_PAYNETEASYFORM_LOGIN', 'MODULE_PAYMENT_PAYNETEASYFORM_SIGNING_KEY') as $name)
+        {
+            if ($value($name) === '')
+            {
+                return $name;
+            }
+        }
+
+        if (!preg_match('/^\d+$/', $value('MODULE_PAYMENT_PAYNETEASYFORM_END_POINT')) || (int) $value('MODULE_PAYMENT_PAYNETEASYFORM_END_POINT') <= 0)
+        {
+            return 'MODULE_PAYMENT_PAYNETEASYFORM_END_POINT';
+        }
+
+        $modes = array
+        (
+            'sandbox'       => 'MODULE_PAYMENT_PAYNETEASYFORM_SANDBOX_GATEWAY',
+            'production'    => 'MODULE_PAYMENT_PAYNETEASYFORM_PRODUCTION_GATEWAY'
+        );
+        // The mode and the address exactly as the library gets them
+        $mode = defined('MODULE_PAYMENT_PAYNETEASYFORM_GATEWAY_MODE') ? (string) MODULE_PAYMENT_PAYNETEASYFORM_GATEWAY_MODE : '';
+        if (!isset($modes[$mode]))
+        {
+            return 'MODULE_PAYMENT_PAYNETEASYFORM_GATEWAY_MODE';
+        }
+
+        // The rule of the library for the gateway address
+        $this->get_payment_aggregate();
+        if (   !defined($modes[$mode])
+            || !\PaynetEasy\PaynetEasyApi\Util\Validator::validateByRule(constant($modes[$mode]),
+                                                                       \PaynetEasy\PaynetEasyApi\Util\Validator::HTTPS_URL, false))
+        {
+            return $modes[$mode];
+        }
+
+        return null;
+    }
+
+    /**
+     * Remembers in the session the cart checked out for the order: the cart is cleared once,
+     * when the customer comes back after the payment, and only if it was not changed
+     *
+     * @param       integer     $order_id       Order id
+     */
+    protected function remember_checkout_cart($order_id)
+    {
+        if (isset($_SESSION))
+        {
+            $_SESSION['payneteasyform_cart'] = array
+            (
+                'order_id'  => (int) $order_id,
+                'cart_id'   => isset($GLOBALS['cart']->cartID) ? (string) $GLOBALS['cart']->cartID : ''
+            );
+        }
     }
 
     /**
@@ -477,13 +562,23 @@ class payneteasyform
     /**
      * Log exception message
      *
-     * @param       Exception       $error      Exception to log
+     * @param       \Throwable      $error      Exception to log
      */
     protected function log_exception(\Throwable $error)
     {
-        // The catalog has no logger class: write to the PHP error log
-        // Only the class and the code: the message and the stack can hold customer data
-        error_log('PaynetEasy: ' . get_class($error) . ' (code ' . (int) $error->getCode() . ')');
+        // The catalog has no logger class: write to the PHP error log.
+        // The message is shortened and customer values are hidden, the stack is not logged
+        try
+        {
+            $this->get_payment_aggregate();
+            $text = PaynetPaymentAggregate::describe_exception($error);
+        }
+        catch (\Throwable $e)
+        {
+            $text = get_class($error) . ' (code ' . (int) $error->getCode() . ')';
+        }
+
+        error_log('PaynetEasy: ' . $text);
     }
 
     /**

@@ -61,6 +61,14 @@ class PaynetPaymentAggregate
      */
     public function finish_sale(OsCommerceOrder $oscommerce_order, array $callback_data, $customer_return = false)
     {
+        // Only the sale finishes the payment: a refund, chargeback or cancel notification is not
+        // its result, whatever its status is
+        $type = isset($callback_data['type']) ? strtolower(trim((string) $callback_data['type'])) : '';
+        if ($type !== '' && $type !== 'sale')
+        {
+            throw new \PaynetEasy\PaynetEasyApi\Exception\ValidationException('A notification of another operation is not a payment result');
+        }
+
         $paynet_transaction = $this->get_paynet_transaction($oscommerce_order);
         $paynet_transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
 
@@ -137,6 +145,44 @@ class PaynetPaymentAggregate
         // request lists all fields, the status among them: it is temporary too. A lost approval
         // costs more than a few repeated notifications.
         return (bool) preg_match('/not confirmed by the gateway: (.*, )?status(,|$)/', $exception->getMessage());
+    }
+
+    /**
+     * Short text about the exception for the log: the class and the code. The message is added
+     * only for the validation and request exceptions of the library, which name fields, not
+     * values; it is masked anyway and cut to 300 characters. Other messages (the gateway error
+     * text, the database, PHP) may hold customer data and are not logged.
+     *
+     * @param       \Throwable     $exception
+     *
+     * @return      string
+     */
+    public static function describe_exception(\Throwable $exception)
+    {
+        $text = get_class($exception) . ' (code ' . (int) $exception->getCode() . ')';
+
+        if (   !$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+            && !$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\RequestException)
+        {
+            return $text;
+        }
+
+        $message = preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string) $exception->getMessage());
+
+        // Quoted parts, values of "key=value" and "key: value" pairs, e-mail addresses
+        // and long numbers (card, phone) are hidden
+        $message = preg_replace('/\'[^\']*\'|"[^"]*"/', "'***'", $message);
+        $message = preg_replace('/([\w.\[\]-]+)(\s*[=:]\s*)(?!\'\*\*\*\')[^\s,;&]+/', '$1$2***', $message);
+        $message = preg_replace('/[^\s@\'"]+@[^\s@\'"]+/', '***', $message);
+        $message = preg_replace('/\d[\d -]{8,}\d/', '***', $message);
+
+        $message = trim(preg_replace('/\s+/', ' ', $message));
+        if (strlen($message) > 300)
+        {
+            $message = substr($message, 0, 300) . '...';
+        }
+
+        return $text . ($message !== '' ? ': ' . $message : '');
     }
 
     /**
