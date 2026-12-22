@@ -19,12 +19,18 @@ $is_server_callback = isset($_GET['callback']) && $_GET['callback'] === '1';
 $gateway_fields = array();
 $request = array_merge($_GET, $_POST);
 foreach (array('order_id', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
-               'merchant-order-id', 'control', 'merchant_control', 'amount') as $field)
+               'merchant-order-id', 'control', 'merchant_control', 'amount', 'type') as $field)
 {
     if (isset($request[$field]) && is_scalar($request[$field]))
     {
         $gateway_fields[$field] = substr((string) $request[$field], 0, 255);
     }
+}
+// The operation is told only by the server notification: the return of the customer is the
+// sale, whatever fields it carries
+if (!$is_server_callback)
+{
+    unset($gateway_fields['type']);
 }
 
 if (!$is_server_callback && isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
@@ -34,6 +40,14 @@ if (!$is_server_callback && isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUE
     header('Referrer-Policy: no-referrer');
     header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($gateway_fields), true, 303);
     exit;
+}
+
+// A notification that is stopped before its answer (the database layer of the shop may end
+// the script) is sent again by the gateway: the final answer code is set when it is known
+if ($is_server_callback)
+{
+    http_response_code(503);
+    header('Retry-After: 60');
 }
 
 chdir('../../../../');
@@ -136,23 +150,37 @@ class SaleFinisher
 
         $status   = $this->get_order_status_id($order_id);
 
+        // A notification of the gateway about a refund, chargeback, cancel or void of the payment
+        // of this order is not the result of the payment: the order is not changed, the merchant
+        // gets a note. The type is not signed: only the server notification about the stored
+        // payment of the order and a known operation are taken as such. Other types are refused
+        // by the payment aggregate.
+        $type = isset($callback_data['type']) ? strtolower(trim((string) $callback_data['type'])) : '';
+        if (    $this->_is_server_callback && $this->_is_signed
+            &&  in_array($type, array('reversal', 'chargeback', 'cancel', 'void'), true))
+        {
+            $this->note_other_operation($order_id, $type, $callback_data);
+            $this->callback_answer(200, 'OK');
+        }
+
+        // The payment is not finished yet: the final notification comes later. The status is
+        // compared as the library reads it (lowercase), the signature covers that value
+        if (    $this->_is_server_callback && $this->_is_signed
+            &&  isset($callback_data['status']) && strtolower((string) $callback_data['status']) === 'processing')
+        {
+            $this->callback_answer(200, 'OK');
+        }
+
         // Only an order waiting for payment changes its state
         if (!$this->is_awaiting_payment($status))
         {
             if ($status === (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS)
             {
                 // The order may have been paid by the server callback: the cart of the
-                // returning customer is cleared here
-                if (!$this->_is_server_callback && $this->is_order_of_session_customer($order_id))
+                // returning customer is cleared once, a later visit does not touch the cart
+                if (!$this->_is_server_callback)
                 {
-                    try
-                    {
-                        $this->clear_cart($this->get_order($order_id));
-                    }
-                    catch (\Exception $e)
-                    {
-                        $this->log_exception($e, $order_id);
-                    }
+                    $this->clear_checkout_cart($order_id);
                 }
 
                 $this->success_redirect();
@@ -161,6 +189,16 @@ class SaleFinisher
             // An approved payment of an order processed further (cancelled or changed by the
             // merchant while the customer paid) is not lost: the order gets a note
             $late_approval = $status !== null ? $this->note_unexpected_payment($order_id, $status, $callback_data) : false;
+
+            // The approval of the payment that paid the order, the order was changed later
+            if ($late_approval === 'paid')
+            {
+                if (!$this->_is_server_callback)
+                {
+                    $this->clear_checkout_cart($order_id);
+                }
+                $this->success_redirect();
+            }
 
             // A notification for an order that already has its result needs no repeat, unless it
             // is an approval that can not be checked now: the gateway sends it again
@@ -222,18 +260,143 @@ class SaleFinisher
             $this->wait_page($order_id, $callback_data);
         }
 
+        // A failure to record the result: the gateway sends the notification again,
+        // the customer waits for the result
+        try
+        {
+            if ($response->isApproved())
+            {
+                $this->approve_order($order);
+            }
+            else
+            {
+                $this->cancel_order($order, MODULE_PAYMENT_PAYNETEASYFORM_DECLINED);
+            }
+        }
+        catch (\Throwable $e)
+        {
+            $this->log_exception($e, $order_id);
+            $this->not_processed($order_id, $callback_data, true);
+        }
+
         if ($response->isApproved())
         {
-            $this->approve_order($order);
             $this->success_redirect();
         }
-        else
-        {
-            $message = MODULE_PAYMENT_PAYNETEASYFORM_DECLINED;
 
-            $this->cancel_order($order, $message);
-            $this->error_redirect('declined');
+        $this->error_redirect('declined');
+    }
+
+    /**
+     * The request failed with an unexpected error: the gateway sends the notification again,
+     * the customer sees that the result is not known yet
+     *
+     * @param       \Throwable      $error          Error
+     * @param       integer         $order_id       Order id
+     */
+    public function fail(\Throwable $error, $order_id)
+    {
+        $this->log_exception($error, (int) $order_id);
+
+        try
+        {
+            $this->unlock_order();
         }
+        catch (\Throwable $e)
+        {
+            $this->_lock_name = null;
+        }
+
+        if ($this->_is_server_callback)
+        {
+            $this->callback_answer(503, 'RETRY');
+        }
+
+        try
+        {
+            $this->message_page(MODULE_PAYMENT_PAYNETEASYFORM_UNKNOWN);
+        }
+        catch (\Throwable $e)
+        {
+            header('Content-Type: text/plain; charset=UTF-8');
+            echo MODULE_PAYMENT_PAYNETEASYFORM_UNKNOWN;
+            exit;
+        }
+    }
+
+    /**
+     * Adds one note per payment, operation type and status about a signed notification of an
+     * operation that is not the sale (refund, chargeback, cancel): the order is not changed
+     *
+     * @param       integer     $order_id       Order id
+     * @param       string      $type           Operation type of the notification
+     * @param       array       $callback_data  Gateway fields of the request
+     */
+    protected function note_other_operation($order_id, $type, array $callback_data)
+    {
+        $payment = isset($callback_data['orderid']) ? $callback_data['orderid']
+                 : (isset($callback_data['paynet-order-id']) ? $callback_data['paynet-order-id'] : '');
+        $payment = self::safe_value($payment);
+        $type    = self::safe_value($type);
+        $state   = self::safe_value(isset($callback_data['status']) ? $callback_data['status'] : '');
+
+        // The operation type is not signed: the note only repeats what the notification says.
+        // A repeat of the same notification adds nothing, another status adds its own note.
+        $this
+            ->get_database_aggregate()
+            ->add_order_note($order_id, 0, 'PaynetEasy: a notification about payment ' . $payment .
+                             " names the operation '" . $type . "' with status '" . ($state !== '' ? $state : 'unknown') . "'." .
+                             ' The order was not changed; check the payment in the PaynetEasy merchant interface.')
+        ;
+    }
+
+    /**
+     * A gateway value for a note: letters, digits and dashes only, up to 32 characters
+     *
+     * @param       mixed       $value
+     *
+     * @return      string
+     */
+    protected static function safe_value($value)
+    {
+        return substr(preg_replace('/[^A-Za-z0-9-]/', '', is_scalar($value) ? (string) $value : ''), 0, 32);
+    }
+
+    /**
+     * True if the private note of the module records that this payment approved the order
+     *
+     * @param       integer     $order_id       Order id
+     * @param       string      $paynet_id      Payment id in the gateway
+     *
+     * @return      boolean
+     */
+    protected function is_paid_by_payment($order_id, $paynet_id)
+    {
+        $payment = self::safe_value($paynet_id);
+        if ($payment === '')
+        {
+            return false;
+        }
+
+        $row = tep_db_fetch_array(tep_db_query(
+            "select orders_status_history_id from " . TABLE_ORDERS_STATUS_HISTORY .
+            " where orders_id = '" . (int) $order_id . "'" .
+            " and orders_status_id = 0 and comments = '" . tep_db_input(self::approval_line($payment)) . "' limit 1"
+        ));
+
+        return !empty($row);
+    }
+
+    /**
+     * The line of the order history that names the payment that approved the order
+     *
+     * @param       string      $payment        Payment id in the gateway (letters, digits, dashes)
+     *
+     * @return      string
+     */
+    protected static function approval_line($payment)
+    {
+        return 'PaynetEasy: payment ' . $payment . ' approved';
     }
 
     /**
@@ -245,7 +408,8 @@ class SaleFinisher
      * @param       array       $callback_data  Gateway fields of the request
      *
      * @return      string|false                'approved' for a checked approval, 'unknown' for a signed
-     *                                          approval that can not be checked now, false otherwise
+     *                                          approval that can not be checked now, 'paid' for a signed
+     *                                          approval of the payment that paid the order, false otherwise
      */
     protected function note_unexpected_payment($order_id, $status, array $callback_data)
     {
@@ -262,6 +426,12 @@ class SaleFinisher
             if (empty($order->info['paynet_order_id']))
             {
                 return false;
+            }
+
+            // The payment that paid the order: the merchant changed the order later
+            if ($this->_is_signed && $this->is_paid_by_payment($order_id, $order->info['paynet_order_id']))
+            {
+                return 'paid';
             }
 
             $response = $this
@@ -281,10 +451,19 @@ class SaleFinisher
 
         $payment = preg_replace('/[^0-9]/', '', (string) $order->info['paynet_order_id']);
 
-        $this
-            ->get_database_aggregate()
-            ->add_order_note($order_id, $status, 'PaynetEasy: payment ' . $payment . ' was approved, but the order had already been processed. The order status was not changed, check the payment.')
-        ;
+        try
+        {
+            $this
+                ->get_database_aggregate()
+                ->add_order_note($order_id, $status, 'PaynetEasy: payment ' . $payment . ' was approved, but the order had already been processed. The order status was not changed, check the payment.')
+            ;
+        }
+        catch (\Throwable $e)
+        {
+            // The approval is not lost: the gateway sends the notification again
+            $this->log_exception($e, $order_id);
+            return $this->_is_signed ? 'unknown' : false;
+        }
 
         return 'approved';
     }
@@ -319,14 +498,9 @@ class SaleFinisher
      */
     protected function is_payment_of_order($order_id, array $callback_data)
     {
-        try
-        {
-            $payment = $this->get_database_aggregate()->select_payment($order_id);
-        }
-        catch (\Throwable $e)
-        {
-            return false;
-        }
+        // A failure of the database is not taken for another payment: it goes to the handler
+        // of the request, the gateway sends the notification again
+        $payment = $this->get_database_aggregate()->select_payment($order_id);
 
         $paynet_id = isset($callback_data['orderid']) ? $callback_data['orderid']
                    : (isset($callback_data['paynet-order-id']) ? $callback_data['paynet-order-id'] : '');
@@ -449,10 +623,7 @@ class SaleFinisher
             ->update_order_status($order)
         ;
 
-        $this
-            ->get_mailer_aggregate()
-            ->send_order_update_email($order)
-        ;
+        $this->send_update_email($order);
     }
 
     /**
@@ -470,12 +641,55 @@ class SaleFinisher
             ->update_order_status($order)
         ;
 
-        $this
-            ->get_mailer_aggregate()
-            ->send_order_update_email($order)
-        ;
+        // A private note names the payment that paid the order: a repeated approval of it is not
+        // taken for another payment (the customer does not see the note)
+        $payment = self::safe_value($order->info['paynet_order_id']);
+        if ($payment !== '')
+        {
+            try
+            {
+                $this
+                    ->get_database_aggregate()
+                    ->add_order_note($order->info['order_id'], 0, self::approval_line($payment))
+                ;
+            }
+            catch (\Throwable $e)
+            {
+                $this->log_exception($e, $order->info['order_id']);
+            }
+        }
 
-        $this->clear_cart($order);
+        $this->send_update_email($order);
+
+        // The result is recorded: the cart is not needed any more
+        try
+        {
+            $this->clear_cart($order);
+        }
+        catch (\Throwable $e)
+        {
+            $this->log_exception($e, $order->info['order_id']);
+        }
+    }
+
+    /**
+     * Sends the e-mail about the order change; a failure is logged, the recorded result stays
+     *
+     * @param       OsCommerceOrder     $order      Order
+     */
+    protected function send_update_email(OsCommerceOrder $order)
+    {
+        try
+        {
+            $this
+                ->get_mailer_aggregate()
+                ->send_order_update_email($order)
+            ;
+        }
+        catch (\Throwable $e)
+        {
+            $this->log_exception($e, $order->info['order_id']);
+        }
     }
 
     /**
@@ -495,10 +709,7 @@ class SaleFinisher
         {
             if ($temporary)
             {
-                header('HTTP/1.1 503 Service Unavailable');
-                header('Retry-After: 60');
-                echo 'RETRY';
-                exit;
+                $this->callback_answer(503, 'RETRY');
             }
 
             $this->error_redirect();
@@ -574,10 +785,7 @@ class SaleFinisher
                     // returning customer is cleared, as for a return after the payment
                     if ($status === (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS && !$this->_is_server_callback)
                     {
-                        if ($this->is_order_of_session_customer($order_id))
-                        {
-                            $this->clear_cart($this->get_order($order_id));
-                        }
+                        $this->clear_checkout_cart($order_id);
                         $this->success_redirect();
                     }
                 }
@@ -631,12 +839,11 @@ class SaleFinisher
         if ($this->_is_server_callback)
         {
             // A declined payment is a processed notification too
-            if ($error_code !== 'declined')
+            if ($error_code === 'declined')
             {
-                header('HTTP/1.1 400 Bad Request');
+                $this->callback_answer(200, 'OK');
             }
-            echo $error_code === 'declined' ? 'OK' : 'ERROR';
-            exit;
+            $this->callback_answer(400, 'ERROR');
         }
 
         $params  = 'payment_error=payneteasyform&error=' . urlencode($error_code);
@@ -652,21 +859,36 @@ class SaleFinisher
 
         if ($this->_is_server_callback)
         {
-            echo 'OK';
-            exit;
+            $this->callback_answer(200, 'OK');
         }
 
         tep_redirect(tep_href_link(FILENAME_CHECKOUT_SUCCESS, '', 'SSL'));
     }
 
     /**
-     * Method clears shopping cart of the order customer
+     * Answers the gateway notification with the code and a short text
      *
-     * The gateway returns the customer with a cross-site POST,
-     * which may come without the shop session: the saved cart is cleared too.
-     *
-     * @param       order       $order              Order
+     * @param       integer     $code       HTTP code: 200 processed, 503 send again, 400 not accepted
+     * @param       string      $text       Text of the answer
      */
+    protected function callback_answer($code, $text)
+    {
+        $this->unlock_order();
+
+        http_response_code((int) $code);
+        if ((int) $code === 503)
+        {
+            header('Retry-After: 60');
+        }
+        else
+        {
+            header_remove('Retry-After');
+        }
+
+        echo $text;
+        exit;
+    }
+
     /**
      * True, if the order belongs to the customer of the current session
      *
@@ -688,6 +910,14 @@ class SaleFinisher
         return !empty($row['customers_id']) && (int) $row['customers_id'] === (int) $GLOBALS['customer_id'];
     }
 
+    /**
+     * Method clears shopping cart of the order customer
+     *
+     * The gateway returns the customer with a cross-site POST,
+     * which may come without the shop session: the saved cart is cleared too.
+     *
+     * @param       OsCommerceOrder     $order      Order
+     */
     protected function clear_cart(OsCommerceOrder $order)
     {
         $row = tep_db_fetch_array(tep_db_query(
@@ -707,19 +937,75 @@ class SaleFinisher
         tep_session_unregister('shipping');
         tep_session_unregister('payment');
         tep_session_unregister('comments');
+
+        // The checkout of the order is finished in this session
+        unset($_SESSION['payneteasyform_cart']);
+    }
+
+    /**
+     * Clears the cart of the returning customer once, after the order was paid by the gateway
+     * notification: only the cart this session checked out for the order, unchanged since then.
+     * A later visit, or a cart changed after the checkout, is not touched.
+     *
+     * @param       integer     $order_id       Order id
+     */
+    protected function clear_checkout_cart($order_id)
+    {
+        if (   !isset($_SESSION['payneteasyform_cart']['order_id'], $_SESSION['payneteasyform_cart']['cart_id'])
+            || (int) $_SESSION['payneteasyform_cart']['order_id'] !== (int) $order_id)
+        {
+            return;
+        }
+
+        $cart_id = (string) $_SESSION['payneteasyform_cart']['cart_id'];
+
+        // The cart was changed after the checkout: it is not cleared and not checked again
+        if ($cart_id === '' || !isset($GLOBALS['cart']->cartID) || (string) $GLOBALS['cart']->cartID !== $cart_id)
+        {
+            unset($_SESSION['payneteasyform_cart']);
+            return;
+        }
+
+        // The mark is dropped by clear_cart() after the cart was cleared: a failure is
+        // retried on the next visit
+        try
+        {
+            if ($this->is_order_of_session_customer($order_id))
+            {
+                $this->clear_cart($this->get_order($order_id));
+            }
+            else
+            {
+                unset($_SESSION['payneteasyform_cart']);
+            }
+        }
+        catch (\Throwable $e)
+        {
+            $this->log_exception($e, $order_id);
+        }
     }
 
     /**
      * Log exception message
      *
-     * @param       Exception       $error      Exception to log
+     * @param       \Throwable      $error      Exception to log
      * @param       integer         $order_id   Order the request is for, 0 if not known
      */
     protected function log_exception(\Throwable $error, $order_id = 0)
     {
-        // The catalog has no logger class: write to the PHP error log
-        // Only the class and the code: the message can hold customer data
-        error_log('PaynetEasy: ' . get_class($error) . ' (code ' . (int) $error->getCode() . ')' . ($order_id ? ', order ' . (int) $order_id : ''));
+        // The catalog has no logger class: write to the PHP error log.
+        // The message is shortened and customer values are hidden
+        try
+        {
+            $this->get_payment_aggregate();
+            $text = PaynetPaymentAggregate::describe_exception($error);
+        }
+        catch (\Throwable $e)
+        {
+            $text = get_class($error) . ' (code ' . (int) $error->getCode() . ')';
+        }
+
+        error_log('PaynetEasy: ' . $text . ($order_id ? ', order ' . (int) $order_id : ''));
     }
 
     /**
@@ -772,4 +1058,13 @@ class SaleFinisher
 }
 
 $sale_finisher = new SaleFinisher;
-$sale_finisher->finish_sale(isset($_GET['order_id']) ? $_GET['order_id'] : 0, $gateway_fields, $is_server_callback);
+$order_id      = isset($_GET['order_id']) && is_scalar($_GET['order_id']) ? (int) $_GET['order_id'] : 0;
+
+try
+{
+    $sale_finisher->finish_sale($order_id, $gateway_fields, $is_server_callback);
+}
+catch (\Throwable $e)
+{
+    $sale_finisher->fail($e, $order_id);
+}

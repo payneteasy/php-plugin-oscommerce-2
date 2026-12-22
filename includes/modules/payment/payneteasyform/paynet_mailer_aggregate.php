@@ -83,7 +83,7 @@ class PaynetMailerAggregate
     {
         $invoice_url  = tep_href_link(FILENAME_ACCOUNT_HISTORY_INFO, 'order_id=' . $order->info['order_id'], 'SSL', false);
 
-        $common_info  = EMAIL_TEXT_ORDER_NUMBER . ': ' . $order->info['order_id'] . "\n" .
+        $common_info  = EMAIL_TEXT_ORDER_NUMBER . ': ' . $order->info['order_id'] . "\n";
         $common_info .= EMAIL_TEXT_INVOICE_URL  . ': ' . $invoice_url . "\n";
         $common_info .= EMAIL_TEXT_DATE_ORDERED . ': ' . $this->format_long_date() . "\n";
 

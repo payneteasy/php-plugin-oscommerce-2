@@ -189,10 +189,12 @@ class PaynetDatabaseAggregate
     }
 
     /**
-     * Adds a comment to the order history once, the order status is not changed
+     * Adds a private merchant note to the order history once, the order status is not changed.
+     * The note has no order status: the customer account shows only the history rows of
+     * public statuses, the admin order page shows every row.
      *
      * @param       integer     $order_id       Order id
-     * @param       integer     $status_id      Current order status
+     * @param       integer     $status_id      Current order status (not written to the note)
      * @param       string      $comment        Comment
      */
     public function add_order_note($order_id, $status_id, $comment)
@@ -209,7 +211,7 @@ class PaynetDatabaseAggregate
         tep_db_perform(TABLE_ORDERS_STATUS_HISTORY, array
         (
             'orders_id'         => (int) $order_id,
-            'orders_status_id'  => (int) $status_id,
+            'orders_status_id'  => 0,
             'date_added'        => 'now()',
             'customer_notified' => 0,
             'comments'          => $comment
