@@ -554,8 +554,13 @@ class payneteasyform
      */
     protected function get_return_url(OsCommerceOrder $order)
     {
+        // The return token tells the customer of the order from anyone else who knows its number
+        // (the gateway notification address is built from this one and carries it too, it is
+        // not used there)
+        $order_id = (int) $order->info['order_id'];
+
         return tep_href_link('ext/modules/payment/payneteasyform/sale_finisher.php',
-                             "order_id={$order->info['order_id']}",
+                             'order_id=' . $order_id . '&rt=' . $this->get_payment_aggregate()->return_token($order_id),
                              'SSL');
     }
 

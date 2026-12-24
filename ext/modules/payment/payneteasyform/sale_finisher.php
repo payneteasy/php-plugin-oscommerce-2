@@ -33,12 +33,25 @@ if (!$is_server_callback)
     unset($gateway_fields['type']);
 }
 
+// The return token of the order from the address built by the module: it is checked when the
+// settings of the shop are loaded
+$return_token = isset($_GET['rt']) && is_string($_GET['rt']) && preg_match('/^[0-9a-f]{32}$/', $_GET['rt']) === 1
+              ? $_GET['rt']
+              : '';
+
 if (!$is_server_callback && isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
 {
+    // The same answer for any order number: nothing is read here
+    $location_fields = $gateway_fields;
+    if ($return_token !== '')
+    {
+        $location_fields['rt'] = $return_token;
+    }
+
     // The address carries the signed fields: it is not kept or passed on
     header('Cache-Control: no-store');
     header('Referrer-Policy: no-referrer');
-    header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($gateway_fields), true, 303);
+    header('Location: ' . $_SERVER['SCRIPT_NAME'] . '?' . http_build_query($location_fields), true, 303);
     exit;
 }
 
@@ -113,6 +126,20 @@ class SaleFinisher
     protected $_is_signed = false;
 
     /**
+     * True if the browser request comes from the customer of the order: a valid return token
+     * or the logged-in customer of the order
+     *
+     * @var boolean
+     */
+    protected $_is_owner = false;
+
+    /**
+     * A customer request asks the gateway at most once in this many seconds for the order;
+     * the same gateway notification is processed at most once in this many seconds
+     */
+    const WINDOW_SECONDS = 3;
+
+    /**
      * Times the page of a payment that is not finished opens itself again, every
      * WAIT_SECONDS seconds; then the customer sees that the result is not known yet
      */
@@ -129,15 +156,62 @@ class SaleFinisher
      * Finish sale and redirect customer to payment result page
      *
      * @param       integer     $order_id           Order id to start sale
+     * @param       array       $callback_data      Gateway fields of the request
+     * @param       boolean     $is_server_callback The notification of the gateway itself
+     * @param       string      $return_token       Return token of the request, empty if none
      */
-    public function finish_sale($order_id, array $callback_data, $is_server_callback = false)
+    public function finish_sale($order_id, array $callback_data, $is_server_callback = false, $return_token = '')
     {
         $order_id = (int) $order_id;
         $this->_is_server_callback = (bool) $is_server_callback;
+
+        // The kind of the request is found before the order is locked or its status is read:
+        // a request signed by the gateway for this order (the signature needs only the key of
+        // the shop), the customer of the order (a valid return token, or the logged-in customer
+        // of the order), or anyone else. Anyone else gets the same answer for any order number,
+        // without a lock, a gateway request or a database write.
+        $signature_valid = $order_id > 0
+                        && $this->get_payment_aggregate()->is_signed_request($order_id, $callback_data);
+
+        if ($this->_is_server_callback)
+        {
+            if (!$signature_valid)
+            {
+                $this->outsider_answer();
+            }
+        }
+        else
+        {
+            $this->_is_owner = $order_id > 0
+                            && (   $this->get_payment_aggregate()->is_return_token_valid($order_id, (string) $return_token)
+                                || $this->is_order_of_session_customer($order_id));
+
+            if (!$signature_valid && !$this->_is_owner)
+            {
+                $this->outsider_answer();
+            }
+        }
+
+        if ($this->_is_server_callback)
+        {
+            // A signed notification is not limited by the window of the order, but the same
+            // notification is processed at most once in the window: a repeat is asked to come later
+            if (!$this->get_database_aggregate()->claim_window('n:' . sha1(strtolower(self::control_of($callback_data))),
+                                                               self::WINDOW_SECONDS))
+            {
+                $this->callback_answer(503, 'RETRY', self::WINDOW_SECONDS);
+            }
+        }
+        elseif (!$this->get_database_aggregate()->claim_window('o:' . $order_id, self::WINDOW_SECONDS))
+        {
+            // A customer request asks the gateway at most once in the window for the order:
+            // within it the order is shown as it is, without its lock or a gateway request
+            $this->window_page($order_id, $callback_data);
+        }
+
         // A request with the signature of the gateway: a failure to process it now is
         // temporary and the result may still come
-        $this->_is_signed = $this->get_payment_aggregate()->is_signed_request($order_id, $callback_data)
-                         && $this->is_payment_of_order($order_id, $callback_data);
+        $this->_is_signed = $signature_valid && $this->is_payment_of_order($order_id, $callback_data);
 
         // The customer return and the gateway callback may come at the same time:
         // the order is checked and updated by one request at a time.
@@ -222,7 +296,7 @@ class SaleFinisher
             // after the decline, is checked by the shop
             if (    $status === (int) MODULE_PAYMENT_PAYNETEASYFORM_ERROR_PAYMENT_ORDER_STATUS && $late_approval === false
                 &&  !$this->has_late_approval_note($order_id)
-                &&  ($this->_is_signed || $this->is_order_of_session_customer($order_id)))
+                &&  ($this->_is_signed || $this->_is_owner))
             {
                 $this->error_redirect('declined');
             }
@@ -729,8 +803,10 @@ class SaleFinisher
      *
      * @param       integer     $order_id           Order id
      * @param       array       $callback_data      Signed fields of the return
+     * @param       boolean     $checked            False within the window of the order: the order
+     *                                              was not checked, the last page adds no note
      */
-    protected function wait_page($order_id, array $callback_data)
+    protected function wait_page($order_id, array $callback_data, $checked = true)
     {
         $this->unlock_order();
 
@@ -738,12 +814,23 @@ class SaleFinisher
 
         if ($shown >= self::MAX_WAIT_PAGES)
         {
+            if (!$checked)
+            {
+                $this->message_page(MODULE_PAYMENT_PAYNETEASYFORM_UNKNOWN);
+            }
             $this->unknown_page($order_id, true);
         }
 
-        // The same signed fields: the order may get its result from the gateway notification
+        // The same signed fields: the order may get its result from the gateway notification.
+        // Only the gateway and the customer of the order get here: the address carries the
+        // return token of the order
         $fields = $callback_data;
         $fields['order_id'] = (int) $order_id;
+        $token = $this->get_payment_aggregate()->return_token($order_id);
+        if ($token !== '')
+        {
+            $fields['rt'] = $token;
+        }
         $fields['pne_wait'] = $shown + 1;
 
         $this->message_page(MODULE_PAYMENT_PAYNETEASYFORM_PROCESSING,
@@ -762,7 +849,7 @@ class SaleFinisher
         $this->unlock_order();
 
         // Nobody waits for the result of another order
-        if (!$signed && !$this->is_order_of_session_customer($order_id))
+        if (!$signed && !$this->_is_owner)
         {
             tep_redirect(tep_href_link(FILENAME_DEFAULT));
         }
@@ -868,17 +955,18 @@ class SaleFinisher
     /**
      * Answers the gateway notification with the code and a short text
      *
-     * @param       integer     $code       HTTP code: 200 processed, 503 send again, 400 not accepted
-     * @param       string      $text       Text of the answer
+     * @param       integer     $code           HTTP code: 200 processed, 503 send again, 400 not accepted
+     * @param       string      $text           Text of the answer
+     * @param       integer     $retry_after    Seconds after which a 503 answer asks to send again
      */
-    protected function callback_answer($code, $text)
+    protected function callback_answer($code, $text, $retry_after = 60)
     {
         $this->unlock_order();
 
         http_response_code((int) $code);
         if ((int) $code === 503)
         {
-            header('Retry-After: 60');
+            header('Retry-After: ' . (int) $retry_after);
         }
         else
         {
@@ -887,6 +975,59 @@ class SaleFinisher
 
         echo $text;
         exit;
+    }
+
+    /**
+     * The answer to a request that is neither signed by the gateway for the order nor from the
+     * customer of the order: the same for any order number, given without reading the order.
+     * A notification gets 400, a browser goes to the home page of the shop.
+     */
+    protected function outsider_answer()
+    {
+        if ($this->_is_server_callback)
+        {
+            $this->callback_answer(400, 'ERROR');
+        }
+
+        tep_redirect(tep_href_link(FILENAME_DEFAULT));
+    }
+
+    /**
+     * A customer request within the window of the order: the order is shown as it is, without
+     * its lock or a gateway request. A paid order goes to the success page, any other waits.
+     *
+     * @param       integer     $order_id           Order id
+     * @param       array       $callback_data      Gateway fields of the request
+     */
+    protected function window_page($order_id, array $callback_data)
+    {
+        if ($this->get_order_status_id($order_id) === (int) MODULE_PAYMENT_PAYNETEASYFORM_SUCCESS_PAYMENT_ORDER_STATUS)
+        {
+            $this->clear_checkout_cart($order_id);
+            $this->success_redirect();
+        }
+
+        $this->wait_page($order_id, $callback_data, false);
+    }
+
+    /**
+     * The control code of the gateway fields, empty if none
+     *
+     * @param       array       $callback_data      Gateway fields of the request
+     *
+     * @return      string
+     */
+    protected static function control_of(array $callback_data)
+    {
+        foreach (array('control', 'merchant_control') as $field)
+        {
+            if (isset($callback_data[$field]) && (string) $callback_data[$field] !== '')
+            {
+                return (string) $callback_data[$field];
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -1062,7 +1203,7 @@ $order_id      = isset($_GET['order_id']) && is_scalar($_GET['order_id']) ? (int
 
 try
 {
-    $sale_finisher->finish_sale($order_id, $gateway_fields, $is_server_callback);
+    $sale_finisher->finish_sale($order_id, $gateway_fields, $is_server_callback, $return_token);
 }
 catch (\Throwable $e)
 {
