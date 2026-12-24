@@ -15,6 +15,11 @@ class PaynetDatabaseAggregate
     const TABLE_PAYMENTS = 'payneteasyform_payments';
 
     /**
+     * Table with the last time a request window was taken
+     */
+    const TABLE_WINDOWS = 'payneteasyform_windows';
+
+    /**
      * Create the payments table, if it does not exist yet
      * (the module may be updated by copying the files, without reinstall)
      */
@@ -38,6 +43,80 @@ class PaynetDatabaseAggregate
             "date_added datetime not null, " .
             "primary key (id), key idx_orders_id (orders_id))"
         );
+    }
+
+    /**
+     * Create the table of the request windows, if it does not exist yet: the time a key
+     * (an order for customer requests, a gateway notification) was last taken
+     */
+    public function ensure_windows_table()
+    {
+        // Once per request
+        static $checked = false;
+        if ($checked)
+        {
+            return;
+        }
+        $checked = true;
+
+        tep_db_query(
+            "create table if not exists " . self::TABLE_WINDOWS . " (" .
+            "wkey char(40) not null, " .
+            "asked bigint unsigned not null, " .
+            "primary key (wkey))"
+        );
+    }
+
+    /**
+     * Takes the window of the key: false if the key was taken less than $seconds ago or its
+     * lock is not got in time. The read and the write of the window are made under a lock
+     * of the key.
+     *
+     * @param       string      $key            Key of the window
+     * @param       integer     $seconds        Length of the window
+     *
+     * @return      boolean
+     */
+    public function claim_window($key, $seconds)
+    {
+        $hash = sha1((string) $key);
+        $lock = substr(DB_DATABASE, 0, 30) . '.pnew_' . substr($hash, 0, 24);
+
+        $row = tep_db_fetch_array(tep_db_query("select get_lock('" . tep_db_input($lock) . "', 2) as locked"));
+        if (!$row || (int) $row['locked'] !== 1)
+        {
+            return false;
+        }
+
+        try
+        {
+            $this->ensure_windows_table();
+
+            $now = (int) floor(microtime(true) * 1000);
+            $row = tep_db_fetch_array(tep_db_query(
+                "select asked from " . self::TABLE_WINDOWS . " where wkey = '" . tep_db_input($hash) . "'"
+            ));
+
+            // A time in the future (the clock was set back) does not close the window
+            if ($row && $now >= (int) $row['asked'] && $now - (int) $row['asked'] < (int) $seconds * 1000)
+            {
+                return false;
+            }
+
+            tep_db_query("replace into " . self::TABLE_WINDOWS . " (wkey, asked) values ('" . tep_db_input($hash) . "', " . $now . ")");
+
+            // Old windows are removed now and then
+            if (mt_rand(1, 100) === 1)
+            {
+                tep_db_query("delete from " . self::TABLE_WINDOWS . " where asked < " . ($now - 3600000));
+            }
+        }
+        finally
+        {
+            tep_db_query("select release_lock('" . tep_db_input($lock) . "')");
+        }
+
+        return true;
     }
 
     /**

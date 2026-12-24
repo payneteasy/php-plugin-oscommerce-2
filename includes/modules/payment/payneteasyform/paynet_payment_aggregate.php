@@ -96,10 +96,11 @@ class PaynetPaymentAggregate
         try
         {
             $response = new CallbackResponse($callback_data);
-            $key      = (string) MODULE_PAYMENT_PAYNETEASYFORM_SIGNING_KEY;
+            $key      = self::signing_key();
             $control  = (string) $response->getControlCode();
 
             return  $key !== ''
+                &&  (int) $order_id > 0
                 &&  (string) $response->getPaymentClientId() === (string) (int) $order_id
                 &&  $control !== ''
                 &&  hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
@@ -109,6 +110,52 @@ class PaynetPaymentAggregate
         {
             return false;
         }
+    }
+
+    /**
+     * Return token of the order: the first 32 hex digits of HMAC-SHA256("return:" + order id)
+     * with the signing key. Nothing is stored; a new signing key makes old tokens invalid.
+     * Empty when the key is not set.
+     *
+     * @param       integer     $order_id           Order id
+     *
+     * @return      string
+     */
+    public function return_token($order_id)
+    {
+        $key = self::signing_key();
+
+        return $key !== '' && (int) $order_id > 0
+             ? substr(hash_hmac('sha256', 'return:' . (int) $order_id, $key), 0, 32)
+             : '';
+    }
+
+    /**
+     * True, if the token is the return token of the order
+     *
+     * @param       integer     $order_id           Order id
+     * @param       string      $token              Token of the request
+     *
+     * @return      boolean
+     */
+    public function is_return_token_valid($order_id, $token)
+    {
+        $expected = $this->return_token($order_id);
+
+        return  $expected !== ''
+            &&  is_string($token)
+            &&  preg_match('/^[0-9a-f]{32}$/', $token) === 1
+            &&  hash_equals($expected, $token);
+    }
+
+    /**
+     * The signing key of the module settings, empty when it is not set
+     *
+     * @return      string
+     */
+    protected static function signing_key()
+    {
+        return defined('MODULE_PAYMENT_PAYNETEASYFORM_SIGNING_KEY') ? (string) MODULE_PAYMENT_PAYNETEASYFORM_SIGNING_KEY : '';
     }
 
     /**
