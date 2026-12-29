@@ -3,6 +3,7 @@
 namespace PaynetEasy\PaynetEasyApi;
 
 require_once DIR_FS_CATALOG . 'vendor/autoload.php';
+require_once __DIR__ . '/paynet_status_timeout_client.php';
 
 use order                                   as OsCommerceOrder;
 
@@ -426,6 +427,9 @@ class PaynetPaymentAggregate
         if (!$this->_payment_procesor)
         {
             $this->_payment_procesor = new PaymentProcessor;
+
+            // Short timeouts for the status request, which runs under the order lock
+            $this->_payment_procesor->setGatewayClient(new PaynetStatusTimeoutClient);
         }
 
         return $this->_payment_procesor;
